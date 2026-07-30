@@ -543,6 +543,65 @@ def send_retry_webhook(img_pil):
 
 DROIDCTRL_URL = "http://droidctrl:6080"
 
+ROUND_END_CLIP_SECONDS = float(os.environ.get("ROUND_END_CLIP_SECONDS", "30"))
+
+
+def save_round_end_clip():
+    """Best-effort: pull the last ROUND_END_CLIP_SECONDS from droidctrl's
+    rolling clip buffer (GET /clip) and save it under /backup/round_end_videos/.
+    Runs on a background thread — a slow remux/transfer shouldn't stall the
+    main poll loop right when RETRY needs to be watched."""
+    if not BACKUP_DIR:
+        return
+    try:
+        r = requests.get(f"{DROIDCTRL_URL}/clip",
+                          params={"seconds": ROUND_END_CLIP_SECONDS}, timeout=25)
+    except Exception as e:
+        print(f"[!] round-end clip: request failed: {e}", flush=True)
+        return
+    if r.status_code != 200:
+        print(f"[!] round-end clip: droidctrl returned {r.status_code} — {r.text[:200]}", flush=True)
+        return
+    clip_dir = Path("/backup") / "round_end_videos"
+    clip_dir.mkdir(exist_ok=True)
+    _chown(clip_dir)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    clip_path = clip_dir / f"{ts}_round_end.mp4"
+    clip_path.write_bytes(r.content)
+    _chown(clip_path)
+    print(f"[+] round-end clip saved → {clip_path.name} ({len(r.content)/1e6:.1f} MB)", flush=True)
+
+
+def clip_buffer_keepalive():
+    """Hold a persistent passive WebSocket connection to droidctrl so its
+    screenrecord (and rolling clip buffer) stays alive continuously. Without
+    this, droidctrl only streams while a client is attached — and the
+    existing passive connection (gem.FrameStream) is intentionally
+    short-lived, opened only during active gem-tracking bursts. That leaves
+    the buffer empty most of the time, right when a round-end clip needs
+    the preceding N seconds. This connection is deliberately dumb: it never
+    decodes, just drains and discards bytes to keep the socket (and
+    droidctrl's `clients` set) non-empty."""
+    if not BACKUP_DIR:
+        return
+    import websocket
+    while True:
+        try:
+            ws = websocket.create_connection(STREAM_URL, timeout=10)
+            print("[~] clip buffer keepalive: connected", flush=True)
+            ws.settimeout(30)
+            while True:
+                ws.recv()
+        except Exception as e:
+            print(f"[!] clip buffer keepalive: {e} — reconnecting in 5s", flush=True)
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        time.sleep(5)
+
+
 _item_states = {
     "automator":      True,
     "gem_click":      True,
@@ -673,6 +732,7 @@ def run():
     wait_for_device()
     _register_items()
     threading.Thread(target=_poll_items, daemon=True).start()
+    threading.Thread(target=clip_buffer_keepalive, daemon=True).start()
 
     print(
         f"[*] Automator started — poll every {POLL_INTERVAL}s "
@@ -682,6 +742,7 @@ def run():
     )
 
     retry_time = 0.0
+    round_end_clip_saved = False
     return_time = 0.0
     last_dat_mtime = 0
     gem_first_seen = None
@@ -786,6 +847,9 @@ def run():
             if tower is None:
                 retry_pos = ocr_find(img_pil, "retry")
                 if retry_pos:
+                    if not round_end_clip_saved:
+                        round_end_clip_saved = True
+                        threading.Thread(target=save_round_end_clip, daemon=True).start()
                     auto_retry = flag("resume_round")
                     if not RETRY_WEBHOOK:
                         if auto_retry:
@@ -818,6 +882,7 @@ def run():
                                 flush=True,
                             )
                 else:
+                    round_end_clip_saved = False
                     if retry_time != 0.0:
                         print("[-] retry screen gone — resetting timer", flush=True)
                         retry_time = 0.0
