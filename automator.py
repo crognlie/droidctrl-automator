@@ -739,19 +739,6 @@ def run():
                     continue
                 else:
                     gem_first_seen = None
-                claim_pos = ocr_find_in_region(img_pil, "claim", y0_frac=0.5, x1_frac=0.5)
-                if claim_pos:
-                    if flag("claim_click"):
-                        count_before = read_gem_count(img_pil)
-                        tap(*claim_pos)
-                        time.sleep(1)
-                        count_after = read_gem_count(bgr_to_pil(gem.screencap_raw()))
-                        delta = (f"+{count_after - count_before}" if (count_before is not None and count_after is not None) else "?")
-                        print(f"[+] 'claim' at {claim_pos} — tapping ({count_before}→{count_after}, {delta})", flush=True)
-                    else:
-                        print(f"[.] claim_click off — would tap {claim_pos}", flush=True)
-                    _wakeup.wait(timeout=max(0, POLL_INTERVAL - 1))
-                    continue
             else:
                 print("[-] No tower center found", flush=True)
 
@@ -761,6 +748,23 @@ def run():
                     tap(*resume_pos)
                     _wakeup.wait(timeout=POLL_INTERVAL)
                     continue
+
+            # CLAIM shows up both in-game and on menus, so it's checked
+            # regardless of tower detection (unlike the gem, which only
+            # exists while a tower is on screen).
+            claim_pos = ocr_find_in_region(img_pil, "claim", y0_frac=0.5, x1_frac=0.5)
+            if claim_pos:
+                if flag("claim_click"):
+                    count_before = read_gem_count(img_pil)
+                    tap(*claim_pos)
+                    time.sleep(1)
+                    count_after = read_gem_count(bgr_to_pil(gem.screencap_raw()))
+                    delta = (f"+{count_after - count_before}" if (count_before is not None and count_after is not None) else "?")
+                    print(f"[+] 'claim' at {claim_pos} — tapping ({count_before}→{count_after}, {delta})", flush=True)
+                else:
+                    print(f"[.] claim_click off — would tap {claim_pos}", flush=True)
+                _wakeup.wait(timeout=max(0, POLL_INTERVAL - 1))
+                continue
 
             # Return-to-game check runs regardless of tower detection (overlay
             # can appear even when a false-positive tower is detected)
