@@ -75,6 +75,12 @@ TOWER_ACTIVITY = f"{TOWER_PACKAGE}/com.unity3d.player.UnityPlayerActivity"
 
 MIN_CONFIDENCE = int(os.environ.get("MIN_CONFIDENCE", "80"))
 SCALE = int(os.environ.get("SCALE", "3"))
+# Tesseract normally returns in well under a second; occasionally the
+# subprocess itself wedges for minutes with no OS-level explanation. Without
+# a timeout this blocks the whole poll loop indefinitely (observed hang: one
+# ocr_find call sat for 5+ minutes). pytesseract kills the process and raises
+# RuntimeError on expiry, which the run() loop's try/except already handles.
+OCR_TIMEOUT = int(os.environ.get("OCR_TIMEOUT", "10"))
 
 GEM_MIN_SCORE = float(os.environ.get("GEM_MIN_SCORE", "0.70"))
 GEM_PERIOD = float(os.environ.get("GEM_PERIOD", "12.0"))
@@ -159,6 +165,7 @@ def ocr_find(img_pil, word):
         processed,
         config="--psm 11",
         output_type=pytesseract.Output.DICT,
+        timeout=OCR_TIMEOUT,
     )
     for i, text in enumerate(data["text"]):
         if text.lower().strip() == word and int(data["conf"][i]) >= MIN_CONFIDENCE:
