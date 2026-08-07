@@ -360,13 +360,21 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             # detect_gem_near has no shape filter — it'll happily latch onto any
             # magenta-ish UI (e.g. the Perks-selection modal's purple rows) if the
             # orbit ring disappears mid-track. Re-check the ring periodically and
-            # bail rather than blind-tap for up to 30s more.
+            # bail rather than blind-tap for up to 30s more. Also refresh
+            # tower_cx/tower_cy/ring_r from this reading rather than just checking
+            # liveness — otherwise a bad first_tower reading (e.g. Hough grabbing an
+            # oversized decorative background ring instead of the real orbit ring,
+            # seen on boss-event screens with concentric spiral backgrounds) stays
+            # in effect for the full 30s, letting its inflated ring_r pass off-orbit
+            # detections (like a tap landing on the top HUD bar) as "on-orbit."
             now_mono = time.monotonic()
             if now_mono - last_tower_check >= 0.3:
                 last_tower_check = now_mono
-                if gem.find_tower_center(img_bgr) is None:
+                fresh_tower = gem.find_tower_center(img_bgr)
+                if fresh_tower is None:
                     print("[~] gem tracking: tower lost (menu/modal?) — aborting tracking", flush=True)
                     return
+                tower_cx, tower_cy, ring_r = fresh_tower
 
             dt = ts - prev_time
 
