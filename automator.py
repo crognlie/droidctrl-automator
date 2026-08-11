@@ -863,50 +863,54 @@ def run():
                 print("[-] 'return to game' gone — resuming normal play", flush=True)
                 return_time = 0.0
 
-            if tower is None:
-                retry_pos = ocr_find(img_pil, "retry")
-                if retry_pos:
-                    if not round_end_clip_saved:
-                        round_end_clip_saved = True
-                        threading.Thread(target=save_round_end_clip, daemon=True).start()
-                    auto_retry = flag("resume_round")
-                    if not RETRY_WEBHOOK:
-                        if auto_retry:
-                            print(f"[+] 'retry' at {retry_pos} — tapping", flush=True)
-                            tap(*retry_pos)
-                        else:
-                            print(f"[-] 'retry' found — auto-resume off, waiting for manual input", flush=True)
+            # RETRY runs regardless of tower detection too — Hough circle
+            # detection can false-positive a "ring" on the GAME STATS dialog's
+            # rounded border (observed: fit a full circle to the box outline,
+            # brightness cleared the ring threshold), which would otherwise
+            # make the retry screen permanently invisible to this check.
+            retry_pos = ocr_find(img_pil, "retry")
+            if retry_pos:
+                if not round_end_clip_saved:
+                    round_end_clip_saved = True
+                    threading.Thread(target=save_round_end_clip, daemon=True).start()
+                auto_retry = flag("resume_round")
+                if not RETRY_WEBHOOK:
+                    if auto_retry:
+                        print(f"[+] 'retry' at {retry_pos} — tapping", flush=True)
+                        tap(*retry_pos)
                     else:
-                        now = time.monotonic()
-                        if retry_time == 0.0:
-                            send_retry_webhook(img_pil)
-                            if not auto_retry:
-                                print(f"[-] 'retry' found — auto-resume off, waiting for manual input", flush=True)
-                            elif val("retry_wait", RETRY_WAIT) == 0:
-                                print(f"[+] 'retry' at {retry_pos} — tapping immediately", flush=True)
-                                tap(*retry_pos)
-                            else:
-                                retry_time = now
-                                print(
-                                    f"[+] 'retry' found at {retry_pos} — waiting {val("retry_wait", RETRY_WAIT):.0f}s before clicking",
-                                    flush=True,
-                                )
-                        elif auto_retry and now - retry_time >= val("retry_wait", RETRY_WAIT):
-                            print(f"[+] 'retry' at {retry_pos} — tapping after {now - retry_time:.0f}s", flush=True)
+                        print(f"[-] 'retry' found — auto-resume off, waiting for manual input", flush=True)
+                else:
+                    now = time.monotonic()
+                    if retry_time == 0.0:
+                        send_retry_webhook(img_pil)
+                        if not auto_retry:
+                            print(f"[-] 'retry' found — auto-resume off, waiting for manual input", flush=True)
+                        elif val("retry_wait", RETRY_WAIT) == 0:
+                            print(f"[+] 'retry' at {retry_pos} — tapping immediately", flush=True)
                             tap(*retry_pos)
-                            retry_time = 0.0
                         else:
+                            retry_time = now
                             print(
-                                f"[-] 'retry' found — {'waiting' if auto_retry else 'auto-resume off'} ({now - retry_time:.0f}/{val("retry_wait", RETRY_WAIT):.0f}s)",
+                                f"[+] 'retry' found at {retry_pos} — waiting {val("retry_wait", RETRY_WAIT):.0f}s before clicking",
                                 flush=True,
                             )
-                else:
-                    round_end_clip_saved = False
-                    if retry_time != 0.0:
-                        print("[-] retry screen gone — resetting timer", flush=True)
+                    elif auto_retry and now - retry_time >= val("retry_wait", RETRY_WAIT):
+                        print(f"[+] 'retry' at {retry_pos} — tapping after {now - retry_time:.0f}s", flush=True)
+                        tap(*retry_pos)
                         retry_time = 0.0
                     else:
-                        print("[-] No tower — menu mode, no retry found", flush=True)
+                        print(
+                            f"[-] 'retry' found — {'waiting' if auto_retry else 'auto-resume off'} ({now - retry_time:.0f}/{val("retry_wait", RETRY_WAIT):.0f}s)",
+                            flush=True,
+                        )
+            else:
+                round_end_clip_saved = False
+                if retry_time != 0.0:
+                    print("[-] retry screen gone — resetting timer", flush=True)
+                    retry_time = 0.0
+                elif tower is None:
+                    print("[-] No tower — menu mode, no retry found", flush=True)
 
             if BACKUP_DIR and flag("backup"):
                 r = subprocess.run(
