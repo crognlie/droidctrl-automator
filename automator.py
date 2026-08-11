@@ -546,12 +546,13 @@ def send_retry_webhook(img_pil):
     buf.seek(0)
     msg = RETRY_WEBHOOK_MESSAGE.format(wait=RETRY_WAIT)
     try:
-        requests.post(
+        resp = requests.post(
             RETRY_WEBHOOK,
             data={"content": msg, "avatar_url": RETRY_WEBHOOK_AVATAR},
             files={"file": ("screenshot.png", buf, "image/png")},
             timeout=10,
         )
+        print(f"[*] retry webhook: OK {resp.status_code}", flush=True)
     except Exception as e:
         print(f"[!] webhook failed: {e}", flush=True)
 
