@@ -92,6 +92,19 @@ PIPELINE_LATENCY = float(os.environ.get("PIPELINE_LATENCY", "0.9"))
 # Shorter than PIPELINE_LATENCY because stream frames skip the slow ADB screencap step.
 STREAM_LATENCY = float(os.environ.get("STREAM_LATENCY", "0.2"))
 
+# Hard safety floor, independent of orbit-radius filtering: never tap a
+# detected or predicted gem position above this y coordinate. The top HUD
+# (gem count row, wave/boss progress bar) lives up here, and the gem-shape
+# detector has no region/shape filter — it can latch onto static UI (e.g.
+# the progress bar's magenta icon) and produce a tap that opens a menu and
+# pauses the game (seen 2026-08-27: tap at y=188 opened the Modules/Perks
+# menu and left the game paused for hours). The orbit-radius check alone
+# doesn't catch this because a large enough tower ring makes that y still
+# "on-orbit" by radius. Expressed as a fraction of screen height so it
+# holds across phone resolutions.
+GEM_SAFE_Y_FRAC = float(os.environ.get("GEM_SAFE_Y_FRAC", "0.17"))
+GEM_SAFE_Y_MIN = PHONE_H * GEM_SAFE_Y_FRAC
+
 # Angular velocity estimate updated from consecutive gem detections.
 # Starts at the GEM_PERIOD default; EMA-smoothed (α=0.25) toward the
 # measured value each time we observe the gem on back-to-back polls.
@@ -273,6 +286,9 @@ def detect_on_orbit(img_bgr, tower):
     score, cx, cy, side = g
     if score < GEM_MIN_SCORE:
         return None
+    if cy < GEM_SAFE_Y_MIN:
+        print(f"[-] gem-shape at ({cx},{cy}) rejected — inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
+        return None
     dx, dy = cx - tower[0], cy - tower[1]
     radius = (dx * dx + dy * dy) ** 0.5
     r_min = img_bgr.shape[1] * 0.05
@@ -290,6 +306,9 @@ def try_gem(img_bgr, tower):
         return None
     cx, cy, score, radius = det
     pred = gem.predict_tap((cx, cy), tower, PIPELINE_LATENCY, omega=_smoothed_omega)
+    if pred[1] < GEM_SAFE_Y_MIN:
+        print(f"[-] gem tap ({pred[0]},{pred[1]}) rejected — predicted position inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
+        return None
     print(f"[+] gem at ({cx},{cy}) score={score:.2f} r={radius:.0f} tower=({tower[0]},{tower[1]}) → tap ({pred[0]},{pred[1]})", flush=True)
     return pred, cx, cy, score, radius
 
@@ -406,6 +425,21 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             cx, cy, det_score = det
             radius = math.hypot(cx - tower_cx, cy - tower_cy)
 
+            # Hard safety floor — independent of the ring-radius check below,
+            # which can pass a top-HUD false positive through if ring_r is
+            # large enough (this is exactly how the 2026-08-27 Modules/Perks-
+            # menu incident happened: r=444 was inside ring_r). See
+            # GEM_SAFE_Y_MIN definition for details.
+            if cy < GEM_SAFE_Y_MIN:
+                miss_streak += 1
+                print(f"[~] gem tracking: detection ({cx},{cy}) inside top-HUD safety band "
+                      f"(y<{GEM_SAFE_Y_MIN:.0f}) — ignoring ({miss_streak}/4)", flush=True)
+                if miss_streak >= 4:
+                    return
+                prev_angle = pred_angle
+                prev_time = ts
+                continue
+
             # detect_gem_near has no shape filter, so a stray magenta-ish UI
             # element (e.g. the top "View Perks" bar) can get accepted as the
             # gem. Reject anything outside the orbit ring — real gem hits are
@@ -453,6 +487,13 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             # skip the slow ADB screencap step (~0.8s saved).
             tap_pos = gem.predict_tap((cx, cy), (tower_cx, tower_cy),
                                      STREAM_LATENCY, omega=_smoothed_omega)
+            if tap_pos[1] < GEM_SAFE_Y_MIN:
+                print(f"[~] gem tracking: predicted tap ({tap_pos[0]},{tap_pos[1]}) inside top-HUD "
+                      f"safety band (y<{GEM_SAFE_Y_MIN:.0f}) — refusing to tap", flush=True)
+                miss_streak += 1
+                if miss_streak >= 4:
+                    return
+                continue
             elapsed = ts - loop_start
             print(
                 f"[+] gem tracking tap: ({cx},{cy}) → ({tap_pos[0]},{tap_pos[1]}) "
