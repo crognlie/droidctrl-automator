@@ -105,6 +105,17 @@ STREAM_LATENCY = float(os.environ.get("STREAM_LATENCY", "0.2"))
 GEM_SAFE_Y_FRAC = float(os.environ.get("GEM_SAFE_Y_FRAC", "0.17"))
 GEM_SAFE_Y_MIN = PHONE_H * GEM_SAFE_Y_FRAC
 
+# Matching hard ceiling at the bottom of the play area: never tap at or below
+# this y coordinate either. The zoom stepper (-/x/+) and the Tier/Wave stat
+# box live down here, and tapping the stat box opens a menu the same way the
+# top-HUD false positive did (seen 2026-08-28: tap at y=1488 landed on the
+# Tier/Wave box while the Attack Upgrades panel was open). Measured stepper
+# top edge is y=1375 with the upgrades panel open vs. y=2058 with it closed;
+# use the more restrictive (smaller) value as a flat, state-independent bound
+# since the orbit ring itself never gets anywhere close to that low.
+GEM_SAFE_Y_MAX_FRAC = float(os.environ.get("GEM_SAFE_Y_MAX_FRAC", "0.573"))
+GEM_SAFE_Y_MAX = PHONE_H * GEM_SAFE_Y_MAX_FRAC
+
 # Angular velocity estimate updated from consecutive gem detections.
 # Starts at the GEM_PERIOD default; EMA-smoothed (α=0.25) toward the
 # measured value each time we observe the gem on back-to-back polls.
@@ -289,6 +300,9 @@ def detect_on_orbit(img_bgr, tower):
     if cy < GEM_SAFE_Y_MIN:
         print(f"[-] gem-shape at ({cx},{cy}) rejected — inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
         return None
+    if cy >= GEM_SAFE_Y_MAX:
+        print(f"[-] gem-shape at ({cx},{cy}) rejected — inside bottom-menu safety band (y>={GEM_SAFE_Y_MAX:.0f})", flush=True)
+        return None
     dx, dy = cx - tower[0], cy - tower[1]
     radius = (dx * dx + dy * dy) ** 0.5
     r_min = img_bgr.shape[1] * 0.05
@@ -308,6 +322,9 @@ def try_gem(img_bgr, tower):
     pred = gem.predict_tap((cx, cy), tower, PIPELINE_LATENCY, omega=_smoothed_omega)
     if pred[1] < GEM_SAFE_Y_MIN:
         print(f"[-] gem tap ({pred[0]},{pred[1]}) rejected — predicted position inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
+        return None
+    if pred[1] >= GEM_SAFE_Y_MAX:
+        print(f"[-] gem tap ({pred[0]},{pred[1]}) rejected — predicted position inside bottom-menu safety band (y>={GEM_SAFE_Y_MAX:.0f})", flush=True)
         return None
     print(f"[+] gem at ({cx},{cy}) score={score:.2f} r={radius:.0f} tower=({tower[0]},{tower[1]}) → tap ({pred[0]},{pred[1]})", flush=True)
     return pred, cx, cy, score, radius
@@ -440,6 +457,18 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
                 prev_time = ts
                 continue
 
+            # Matching hard ceiling at the bottom of the play area — see
+            # GEM_SAFE_Y_MAX definition (2026-08-28 Tier/Wave-box incident).
+            if cy >= GEM_SAFE_Y_MAX:
+                miss_streak += 1
+                print(f"[~] gem tracking: detection ({cx},{cy}) inside bottom-menu safety band "
+                      f"(y>={GEM_SAFE_Y_MAX:.0f}) — ignoring ({miss_streak}/4)", flush=True)
+                if miss_streak >= 4:
+                    return
+                prev_angle = pred_angle
+                prev_time = ts
+                continue
+
             # detect_gem_near has no shape filter, so a stray magenta-ish UI
             # element (e.g. the top "View Perks" bar) can get accepted as the
             # gem. Reject anything outside the orbit ring — real gem hits are
@@ -490,6 +519,13 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             if tap_pos[1] < GEM_SAFE_Y_MIN:
                 print(f"[~] gem tracking: predicted tap ({tap_pos[0]},{tap_pos[1]}) inside top-HUD "
                       f"safety band (y<{GEM_SAFE_Y_MIN:.0f}) — refusing to tap", flush=True)
+                miss_streak += 1
+                if miss_streak >= 4:
+                    return
+                continue
+            if tap_pos[1] >= GEM_SAFE_Y_MAX:
+                print(f"[~] gem tracking: predicted tap ({tap_pos[0]},{tap_pos[1]}) inside bottom-menu "
+                      f"safety band (y>={GEM_SAFE_Y_MAX:.0f}) — refusing to tap", flush=True)
                 miss_streak += 1
                 if miss_streak >= 4:
                     return
