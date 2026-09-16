@@ -820,6 +820,7 @@ _item_states = {
     "backup":         True,
     "resume_round":   True,
     "save_game":      False,
+    "check_update":   False,
     "restart_game":   False,
     "retry_wait":     float(RETRY_WAIT),
     "return_wait":    float(RETURN_WAIT),
@@ -838,6 +839,7 @@ ITEMS = [
     {"id": "gem_click",      "type": "toggle",  "desc": "Floating gem claiming",         "state": "true",             "preserve_state": "true",  "order": "50"},
     {"id": "backup",         "type": "toggle",  "desc": "playerInfo.dat backup",         "state": "true",             "preserve_state": "true",  "order": "60"},
     {"id": "save_game",      "type": "button",  "desc": "Save game",         "state": "false",                                         "order": "65"},
+    {"id": "check_update",   "type": "button",  "desc": "Check for update",              "state": "false",                                         "order": "67"},
     {"id": "restart_game",   "type": "button",  "desc": "Restart Tower (graceful)",      "state": "false",                                         "order": "70"},
 ]
 
@@ -916,6 +918,27 @@ def _do_restart():
     print("[*] restart_game complete", flush=True)
 
 
+def _do_check_update():
+    """Manual Play Store update check: called from the poll thread within ~1s of button press."""
+    print("[*] check_update — checking Play Store", flush=True)
+    _set_item("check_update", "false")  # acknowledge before the long wait
+    prev_focus = flag("tower_focus")
+    if prev_focus:
+        _set_item("tower_focus", "false")
+    try:
+        exit_tower()
+        # No kill_tower() here: an installed update kills/replaces the process
+        # on its own, and if no update was found the process is still alive,
+        # so start_tower() just brings it back to the foreground (resume)
+        # instead of forcing a full restart.
+        check_and_install_update()
+        start_tower()
+    finally:
+        if prev_focus:
+            _set_item("tower_focus", "true")
+    print("[*] check_update complete", flush=True)
+
+
 def _poll_items():
     while True:
         try:
@@ -931,6 +954,8 @@ def _poll_items():
                 _wakeup.set()
             if _item_states.get("save_game"):
                 _do_save()
+            if _item_states.get("check_update"):
+                _do_check_update()
             if _item_states.get("restart_game"):
                 _do_restart()
         except Exception as e:
