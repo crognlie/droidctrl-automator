@@ -845,7 +845,7 @@ ITEMS = [
     {"id": "gem_click",      "type": "toggle",  "desc": "Floating gem claiming",         "state": "true",             "preserve_state": "true",  "order": "50"},
     {"id": "backup",         "type": "toggle",  "desc": "playerInfo.dat backup",         "state": "true",             "preserve_state": "true",  "order": "60"},
     {"id": "save_game",      "type": "button",  "desc": "Save game",         "state": "false",                                         "order": "65"},
-    {"id": "check_update",   "type": "button",  "desc": "Check for update",              "state": "false",                                         "order": "67"},
+    {"id": "check_update",   "type": "button",  "desc": "Update",                        "state": "false",                                         "order": "67"},
     {"id": "restart_game",   "type": "button",  "desc": "Restart Tower (graceful)",      "state": "false",                                         "order": "70"},
 ]
 
@@ -958,9 +958,10 @@ def _heartbeat_items():
 
 
 def _update_check_label():
-    elapsed_h = (time.monotonic() - _last_update_check) / 3600
-    total_h = UPDATE_TIMEOUT / 3600
-    return f"Check for update ({elapsed_h:.1f}/{total_h:.0f}h)"
+    remaining_h = (UPDATE_TIMEOUT - (time.monotonic() - _last_update_check)) / 3600
+    if remaining_h <= 0:
+        return "Update (will check on next round end)"
+    return f"Update ({remaining_h:.1f}h to next check)"
 
 
 _pushed_update_label = None
