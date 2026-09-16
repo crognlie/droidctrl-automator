@@ -289,7 +289,8 @@ def _read_playstore_button(img_pil):
     cx0, cy0 = _PLAYSTORE_CROP[0], _PLAYSTORE_CROP[1]
     crop = img_pil.crop(_PLAYSTORE_CROP)
     crop = ImageEnhance.Contrast(crop).enhance(3)
-    data = pytesseract.image_to_data(crop, config="--psm 11", output_type=pytesseract.Output.DICT)
+    data = pytesseract.image_to_data(crop, config="--psm 11", output_type=pytesseract.Output.DICT,
+                                      timeout=OCR_TIMEOUT)
     for i, word in enumerate(data["text"]):
         w = word.strip().lower()
         if w in ("update", "play", "open"):
