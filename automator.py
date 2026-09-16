@@ -325,8 +325,13 @@ def _save_update_check_shot(img_pil, label, tap_xy=None):
     print(f"[*] update check: saved {img_path.name}", flush=True)
 
 
+_last_update_check = time.monotonic() - UPDATE_TIMEOUT  # seeded expired so the first check runs
+
+
 def check_and_install_update():
     """Open Play Store page for The Tower; if Update button is present, tap it and wait for install."""
+    global _last_update_check
+    _last_update_check = time.monotonic()
     print("[*] update check: opening Play Store", flush=True)
     subprocess.run(["adb", "shell", "am", "start", "-a", "android.intent.action.VIEW",
                     "-d", "market://details?id=com.TechTreeGames.TheTower"],
@@ -940,9 +945,48 @@ def _do_check_update():
     print("[*] check_update complete", flush=True)
 
 
+def _heartbeat_items():
+    """Runs on its own thread so a long-running button handler blocking
+    _poll_items() (e.g. a multi-minute check_update) can't starve the
+    heartbeat and trip droidctrl's item decay."""
+    while True:
+        try:
+            requests.get(f"{DROIDCTRL_URL}/item/heartbeat", timeout=5)
+        except Exception as e:
+            print(f"[!] heartbeat: {e}", flush=True)
+        time.sleep(1)
+
+
+def _update_check_label():
+    elapsed_h = (time.monotonic() - _last_update_check) / 3600
+    total_h = UPDATE_TIMEOUT / 3600
+    return f"Check for update ({elapsed_h:.1f}/{total_h:.0f}h)"
+
+
+_pushed_update_label = None
+
+
+def _push_update_label():
+    """Re-registers check_update's desc with the current elapsed/interval
+    hours if it changed since the last push. preserve_state keeps whatever
+    state droidctrl currently has (e.g. a pending click) untouched."""
+    global _pushed_update_label
+    label = _update_check_label()
+    if label == _pushed_update_label:
+        return
+    try:
+        requests.get(f"{DROIDCTRL_URL}/item/register",
+                     params={"id": "check_update", "type": "button", "desc": label,
+                             "preserve_state": "true"}, timeout=5)
+        _pushed_update_label = label
+    except Exception:
+        pass
+
+
 def _poll_items():
     while True:
         try:
+            _push_update_label()
             states = requests.get(f"{DROIDCTRL_URL}/item/states", timeout=5).json()
             changed = False
             with _item_lock:
@@ -968,6 +1012,7 @@ def run():
     wait_for_device()
     _register_items()
     threading.Thread(target=_poll_items, daemon=True).start()
+    threading.Thread(target=_heartbeat_items, daemon=True).start()
     threading.Thread(target=clip_buffer_keepalive, daemon=True).start()
 
     print(
@@ -984,9 +1029,6 @@ def run():
     gem_first_seen = None
     last_gem_tap_time = None
     status_time = time.monotonic()
-    # Expired on start so the first round end after a (re)start always
-    # triggers an update check; subsequent checks follow UPDATE_TIMEOUT.
-    update_timer = time.monotonic() - UPDATE_TIMEOUT
     tower_ticks = 0
     total_ticks = 0
 
@@ -1013,7 +1055,7 @@ def run():
                 gem_ago = f"{(now - last_gem_tap_time) / 60:.1f}m ago" if last_gem_tap_time else "never"
                 gem_count = read_gem_count(img_pil)
                 count_str = f" | gems: {gem_count}" if gem_count is not None else ""
-                update_age_d = (now - update_timer) / 86400
+                update_age_d = (now - _last_update_check) / 86400
                 update_str = f" | update check: {update_age_d:.1f}d/{UPDATE_TIMEOUT/86400:.0f}d"
                 print(f"[~] tower found {tower_ticks}/{total_ticks} polls | last gem tap: {gem_ago}{count_str}{update_str}", flush=True)
                 tower_ticks = 0
@@ -1133,13 +1175,12 @@ def run():
                                 flush=True,
                             )
                     elif auto_retry and now - retry_time >= val("retry_wait", RETRY_WAIT):
-                        if now - update_timer >= UPDATE_TIMEOUT:
-                            days = (now - update_timer) / 86400
+                        if now - _last_update_check >= UPDATE_TIMEOUT:
+                            days = (now - _last_update_check) / 86400
                             print(f"[*] update timer: {days:.1f}d elapsed — checking Play Store before new round", flush=True)
                             check_and_install_update()
                             kill_tower()
                             start_tower()
-                            update_timer = time.monotonic()
                             retry_time = 0.0
                         else:
                             print(f"[+] 'retry' at {retry_pos} — tapping after {now - retry_time:.0f}s", flush=True)
