@@ -1026,6 +1026,7 @@ def run():
     retry_time = 0.0
     round_end_clip_saved = False
     return_time = 0.0
+    battle_time = 0.0
     last_dat_mtime = 0
     gem_first_seen = None
     last_gem_tap_time = None
@@ -1130,10 +1131,20 @@ def run():
             # behind "tower is None".
             battle_pos = ocr_find_in_region(img_pil, "battle", y0_frac=0.6) if flag("resume_round") else None
             if battle_pos:
-                print(f"[+] 'BATTLE' button found — tapping at {battle_pos}", flush=True)
-                tap(*battle_pos)
+                now = time.monotonic()
+                if battle_time == 0.0:
+                    battle_time = now
+                    print(f"[+] 'BATTLE' button found at {battle_pos} — waiting {val('retry_wait', RETRY_WAIT):.0f}s before tapping", flush=True)
+                elif now - battle_time >= val("retry_wait", RETRY_WAIT):
+                    print(f"[+] 'BATTLE' button at {battle_pos} — tapping after {now - battle_time:.0f}s", flush=True)
+                    tap(*battle_pos)
+                    battle_time = 0.0
+                else:
+                    print(f"[-] 'BATTLE' button found — waiting ({now - battle_time:.0f}/{val('retry_wait', RETRY_WAIT):.0f}s)", flush=True)
                 _wakeup.wait(timeout=POLL_INTERVAL)
                 continue
+            elif battle_time != 0.0:
+                battle_time = 0.0
 
             # Return-to-game check runs regardless of tower detection (overlay
             # can appear even when a false-positive tower is detected)
