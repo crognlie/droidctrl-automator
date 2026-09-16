@@ -1048,6 +1048,19 @@ def run():
             tower = gem.find_tower_center(img_bgr)
             img_pil = bgr_to_pil(img_bgr)
 
+            # "OFFLINE" dialog can appear over any screen (in-game or menu),
+            # so it's checked before the tower-gated branches, not inside them.
+            offline_pos = ocr_find_in_region(img_pil, "offline", y0_frac=0.25, y1_frac=0.5)
+            if offline_pos:
+                ok_pos = ocr_find_in_region(img_pil, "ok", y0_frac=0.4, y1_frac=0.6)
+                if ok_pos:
+                    print(f"[+] 'OFFLINE' dialog — tapping OK at {ok_pos}", flush=True)
+                    tap(*ok_pos)
+                else:
+                    print("[-] 'OFFLINE' dialog found but OK button not located", flush=True)
+                _wakeup.wait(timeout=POLL_INTERVAL)
+                continue
+
             total_ticks += 1
             if tower is not None:
                 tower_ticks += 1
