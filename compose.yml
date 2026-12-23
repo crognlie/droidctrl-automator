@@ -2,20 +2,16 @@ services:
   automator:
     build: .
     restart: unless-stopped
+    # Settings come from .env via env_file rather than an `environment:`
+    # passthrough list. When droidctrl's compose `extends` this service,
+    # ${VAR} interpolation reads droidctrl's .env, not this one, and
+    # `environment:` beats `env_file` — so a passthrough list would blank
+    # every setting droidctrl's .env doesn't define. Defaults live in code.
+    env_file:
+      - path: .env
+        required: false
     environment:
       - ADB_SERVER_SOCKET=tcp:droidctrl:5037
-      - POLL_INTERVAL=${POLL_INTERVAL:-10}
-      - RETRY_WAIT=${RETRY_WAIT:-180}
-      - RETRY_WEBHOOK=${RETRY_WEBHOOK:-}
-      - RETRY_WEBHOOK_MESSAGE=${RETRY_WEBHOOK_MESSAGE:-}
-      - RETRY_WEBHOOK_AVATAR=${RETRY_WEBHOOK_AVATAR:-}
-      - MIN_CONFIDENCE=${MIN_CONFIDENCE:-80}
-      - SCALE=${SCALE:-3}
-      - GEM_MIN_SCORE=${GEM_MIN_SCORE:-0.70}
-      - GEM_PERIOD=${GEM_PERIOD:-12.0}
-      - PIPELINE_LATENCY=${PIPELINE_LATENCY:-0.9}
-      - BACKUP_DIR=${BACKUP_DIR:-}
-      - BACKUP_WEBHOOK=${BACKUP_WEBHOOK:-}
     volumes:
       - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey:/root/.android/adbkey:ro
       - ${ADB_KEY_DIR:-${HOME}/.android}/adbkey.pub:/root/.android/adbkey.pub:ro
