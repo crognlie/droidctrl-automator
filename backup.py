@@ -9,6 +9,8 @@ from datetime import datetime
 
 import requests
 
+from player_dat import decode_player_dat
+
 SRC = "/sdcard/Android/data/com.TechTreeGames.TheTower/files/playerInfo.dat"
 DST_DAT = "/backup/playerInfo.dat"
 
@@ -55,15 +57,25 @@ try:
     print(f"[*] playerInfo.dat changed — backed up → also {datestamp}", flush=True)
 
     webhook = os.environ.get("BACKUP_WEBHOOK", "")
+    payload = None
     if webhook:
-        print(f"[*] backup webhook: POSTing playerInfo.dat to {webhook}", flush=True)
+        # The game now writes an encrypted TDS1 save; n8n needs the decoded
+        # NRBF payload. Skip the POST on decode failure rather than send
+        # bytes the workflow can't parse.
         try:
             with open(DST_DAT, "rb") as f:
-                resp = requests.post(
-                    webhook,
-                    files={"file": ("playerInfo.dat", f, "application/octet-stream")},
-                    timeout=15,
-                )
+                payload = decode_player_dat(f.read())
+        except Exception as e:
+            print(f"[!] backup webhook: decode failed, not sending — {e}", flush=True)
+            payload = None
+    if webhook and payload is not None:
+        print(f"[*] backup webhook: POSTing decoded playerInfo.dat ({len(payload)} bytes) to {webhook}", flush=True)
+        try:
+            resp = requests.post(
+                webhook,
+                files={"file": ("playerInfo.dat", payload, "application/octet-stream")},
+                timeout=15,
+            )
             if resp.ok:
                 print(f"[*] backup webhook: OK {resp.status_code}", flush=True)
             else:
