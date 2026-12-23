@@ -8,8 +8,8 @@ RUN apt-get update && apt-get install -y \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir pytesseract Pillow numpy opencv-python-headless requests websocket-client
+RUN pip install --no-cache-dir pytesseract Pillow numpy opencv-python-headless requests websocket-client cryptography
 
-COPY automator.py gem.py backup.py /
+COPY automator.py gem.py backup.py player_dat.py /
 
 CMD ["python", "-u", "/automator.py"]

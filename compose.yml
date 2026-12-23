@@ -25,6 +25,7 @@ services:
       - ./automator.py:/automator.py:ro
       - ./gem.py:/gem.py:ro
       - ./backup.py:/backup.py:ro
+      - ./player_dat.py:/player_dat.py:ro
       - ${BACKUP_DIR:-/tmp/automator-backup}:/backup
 
 # Join the network droidctrl is on, so we can reach its ADB server.
