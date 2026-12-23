@@ -91,9 +91,23 @@ GEM_PERIOD = float(os.environ.get("GEM_PERIOD", "12.0"))
 # period ≈ 160 px/s on a 1080x2400 frame, so a ~900 ms latency requires
 # predicting ~27° of orbital rotation forward.
 PIPELINE_LATENCY = float(os.environ.get("PIPELINE_LATENCY", "0.9"))
-# Latency for the live-stream tracking path (H.264 frame decode + HTTP tap).
-# Shorter than PIPELINE_LATENCY because stream frames skip the slow ADB screencap step.
-STREAM_LATENCY = float(os.environ.get("STREAM_LATENCY", "0.2"))
+# Extra headroom on top of measured post-screencap elapsed. Includes typical
+# on-device screencap start→bytes latency that t_cap cannot see.
+GEM_TAP_LATENCY = float(os.environ.get("GEM_TAP_LATENCY", "0.40"))
+# Hard cap — full-res Hough used to take ~10s and a 10s lead (≈1 orbit) with
+# a slightly wrong omega lands nowhere near the gem. Prefer a fresh frame.
+GEM_MAX_LEAD = float(os.environ.get("GEM_MAX_LEAD", "2.0"))
+# Tower center is stable in-run; long cache avoids Hough on most polls.
+TOWER_CACHE_SECS = float(os.environ.get("TOWER_CACHE_SECS", "45.0"))
+_cached_tower = None  # (cx, cy, r, monotonic_time)
+# Latency for the live-stream tracking path (decode, HTTP tap, adb shell).
+STREAM_LATENCY = float(os.environ.get("STREAM_LATENCY", "0.45"))
+# Orbit is ~12s; an 8 Hz sample is enough for the magenta centroid lock.
+TRACK_INTERVAL = 0.125
+# When a real tower is on screen, return/retry OCR is cheap after cropping
+# but still not worth every poll. Never stretch this to RETRY_INTERVAL (300s)
+# or a Hough false-positive on the death dialog hides RETRY for minutes.
+OVERLAY_SCAN_GAP = 20.0
 
 # Hard safety floor, independent of orbit-radius filtering: never tap a
 # detected or predicted gem position above this y coordinate. The top HUD
@@ -172,12 +186,11 @@ def preprocess_for_ocr(img_pil):
     img = img_pil.resize((img_pil.width * SCALE, img_pil.height * SCALE), Image.LANCZOS)
     img = img.filter(ImageFilter.SHARPEN)
     img = img.convert("L")
-    img = img.point(lambda x: 255 if x > 140 else 0)
     # Button outlines (long horizontal/vertical white runs) confuse Tesseract's
     # layout analysis and cause it to skip the text inside — notably RETRY/HOME
     # on the post-death screen. Morphologically extract those long lines and
     # subtract them, leaving the glyph strokes intact.
-    arr = np.array(img)
+    arr = np.where(np.array(img) > 140, 255, 0).astype(np.uint8)
     line_len = 40 * SCALE
     h_lines = cv2.morphologyEx(arr, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (line_len, 1)))
     v_lines = cv2.morphologyEx(arr, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, line_len)))
@@ -386,6 +399,10 @@ def wait_for_device(timeout=60):
 
 def detect_on_orbit(img_bgr, tower):
     """Return (cx, cy, score, radius) if a gem is on-orbit, else None."""
+    if tower is None:
+        return None
+    # Shape detector only. The orbit-blob fallback was tapping magenta
+    # particle clusters and burning every poll while the real gem sat.
     g = gem.detect_gem(img_bgr)
     if g is None:
         return None
@@ -400,39 +417,81 @@ def detect_on_orbit(img_bgr, tower):
         return None
     dx, dy = cx - tower[0], cy - tower[1]
     radius = (dx * dx + dy * dy) ** 0.5
-    r_min = img_bgr.shape[1] * 0.05
-    r_max = tower[2]
+    # Gate on screen-fraction orbit band. Hough ring_r is clamped in
+    # find_tower_center; real gems sit at ~0.18–0.28 of screen width.
+    w = img_bgr.shape[1]
+    r_min, r_max = w * 0.16, w * 0.30
     if not (r_min <= radius <= r_max):
-        print(f"[-] gem-shape at ({cx},{cy}) rejected — r={radius:.0f} off-orbit (ring_r={tower[2]})", flush=True)
+        print(f"[-] gem-shape at ({cx},{cy}) rejected — r={radius:.0f} off-orbit (band={r_min:.0f}-{r_max:.0f})", flush=True)
         return None
     return cx, cy, score, radius
 
 
-def try_gem(img_bgr, tower):
-    """Detect gem and return (pred, cx, cy, score, radius) using current _smoothed_omega, or None."""
+def try_gem(img_bgr, tower, lead_s=None):
+    """Detect gem and return (adb_pred, cx, cy, score, radius), or None.
+
+    Safety uses the gem's current position, not the led tap — a long lead
+    into the bottom menu used to skip gems that were still on-orbit.
+    `lead_s` should be measured screencap→now (+ small pad); falls back to
+    GEM_TAP_LATENCY only when the caller has no timestamp.
+    """
     det = detect_on_orbit(img_bgr, tower)
     if det is None:
         return None
     cx, cy, score, radius = det
-    pred = gem.predict_tap((cx, cy), tower, PIPELINE_LATENCY, omega=_smoothed_omega)
-    if pred[1] < GEM_SAFE_Y_MIN:
-        print(f"[-] gem tap ({pred[0]},{pred[1]}) rejected — predicted position inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
+    if cy < GEM_SAFE_Y_MIN:
+        print(f"[-] gem at ({cx},{cy}) rejected — inside top-HUD safety band (y<{GEM_SAFE_Y_MIN:.0f})", flush=True)
         return None
-    if pred[1] >= GEM_SAFE_Y_MAX:
-        print(f"[-] gem tap ({pred[0]},{pred[1]}) rejected — predicted position inside bottom-menu safety band (y>={GEM_SAFE_Y_MAX:.0f})", flush=True)
+    if cy >= GEM_SAFE_Y_MAX:
+        print(f"[-] gem at ({cx},{cy}) rejected — inside bottom-menu safety band (y>={GEM_SAFE_Y_MAX:.0f})", flush=True)
         return None
-    print(f"[+] gem at ({cx},{cy}) score={score:.2f} r={radius:.0f} tower=({tower[0]},{tower[1]}) → tap ({pred[0]},{pred[1]})", flush=True)
+    if lead_s is None:
+        lead_s = GEM_TAP_LATENCY
+    pred = gem.predict_tap((cx, cy), tower, lead_s, omega=_smoothed_omega)
+    print(
+        f"[+] gem at ({cx},{cy}) score={score:.2f} r={radius:.0f} "
+        f"tower=({tower[0]},{tower[1]}) lead={lead_s:.2f}s → tap ({pred[0]},{pred[1]})",
+        flush=True,
+    )
     return pred, cx, cy, score, radius
 
 
-def _stream_tap(x, y):
-    """Fire a tap via the stream server's HTTP endpoint (non-blocking) and return the request time."""
-    t = time.monotonic()
-    try:
-        requests.get(STREAM_TAP_URL, params={"x": x, "y": y}, timeout=2)
-    except Exception as e:
-        print(f"[!] stream tap failed: {e}", flush=True)
-    return t
+def _gem_tap(x, y):
+    """Short ADB dwell-swipe — matched the last confirmed floating-gem hit."""
+    x, y = int(x), int(y)
+    subprocess.run(
+        ["adb", "shell", "input", "swipe", str(x), str(y), str(x), str(y), "80"],
+        timeout=5,
+    )
+    return time.monotonic()
+
+
+def _gem_tap_predicted(cx, cy, tower, lead_s):
+    """Single dwell-swipe at the lead-predicted point."""
+    pred = gem.predict_tap((cx, cy), tower, lead_s, omega=_smoothed_omega)
+    px, py = pred
+    if not (GEM_SAFE_Y_MIN <= py < GEM_SAFE_Y_MAX):
+        if GEM_SAFE_Y_MIN <= cy < GEM_SAFE_Y_MAX:
+            px, py = cx, cy
+            pred = (cx, cy)
+        else:
+            return pred
+    _gem_tap(px, py)
+    return pred
+
+
+def _get_tower(img_bgr):
+    """Hough tower center with a short cache to keep gem polls fast."""
+    global _cached_tower
+    now = time.monotonic()
+    if _cached_tower is not None:
+        cx, cy, r, t0 = _cached_tower
+        if now - t0 <= TOWER_CACHE_SECS:
+            return (cx, cy, r)
+    tower = gem.find_tower_center(img_bgr)
+    if tower is not None:
+        _cached_tower = (tower[0], tower[1], tower[2], now)
+    return tower
 
 
 def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
@@ -471,22 +530,36 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
 
         first_lock = False  # True after first successful gem detection
         last_tower_check = time.monotonic()
+        next_tick = time.monotonic()
+        last_new_frame = time.monotonic()
 
         while True:
+            now_tick = time.monotonic()
+            if now_tick < next_tick:
+                time.sleep(next_tick - now_tick)
+            next_tick += TRACK_INTERVAL
+            if next_tick < time.monotonic():
+                next_tick = time.monotonic() + TRACK_INTERVAL
+
             if time.monotonic() > loop_deadline:
                 print("[~] gem tracking: 30s limit reached — exiting", flush=True)
                 return
 
             frame = fs.latest()
             if frame is None:
-                time.sleep(0.02)
+                if time.monotonic() - last_new_frame > 2.0:
+                    print("[!] gem tracking: no stream frames for 2s — exiting", flush=True)
+                    return
                 continue
 
             ts, img_bgr = frame
             if ts == last_frame_ts:
-                time.sleep(0.01)
+                if time.monotonic() - last_new_frame > 2.0:
+                    print("[!] gem tracking: stream frozen for 2s — exiting", flush=True)
+                    return
                 continue
             last_frame_ts = ts
+            last_new_frame = time.monotonic()
 
             # detect_gem_near has no shape filter — it'll happily latch onto any
             # magenta-ish UI (e.g. the Perks-selection modal's purple rows) if the
@@ -499,7 +572,7 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             # in effect for the full 30s, letting its inflated ring_r pass off-orbit
             # detections (like a tap landing on the top HUD bar) as "on-orbit."
             now_mono = time.monotonic()
-            if now_mono - last_tower_check >= 0.3:
+            if now_mono - last_tower_check >= 0.8:
                 last_tower_check = now_mono
                 fresh_tower = gem.find_tower_center(img_bgr)
                 if fresh_tower is None:
@@ -518,15 +591,14 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             # H.264 frames where the contour is too fragmented for detect_gem.
             # Use a wider window before first lock-on to absorb startup timing
             # uncertainty (stream setup delay can shift the gem by 100-200px).
-            search_r = 130 if first_lock else 250
+            # Search window as a fraction of frame width (130px / 250px at 1080 wide).
+            fw = img_bgr.shape[1]
+            search_r = int(fw * (130 / 1080 if first_lock else 250 / 1080))
             det = gem.detect_gem_near(img_bgr, (pred_cx, pred_cy), search_r=search_r)
-
-            img_pil = bgr_to_pil(img_bgr)
-            count = read_gem_count(img_pil)
 
             if det is None:
                 miss_streak += 1
-                print(f"[~] gem tracking: no gem ({miss_streak}/4) pred=({pred_cx},{pred_cy}) count={count}", flush=True)
+                print(f"[~] gem tracking: no gem ({miss_streak}/4) pred=({pred_cx},{pred_cy})", flush=True)
                 if miss_streak >= 4:
                     return
                 # Advance prediction so the next frame's window stays on-orbit.
@@ -552,9 +624,16 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
                 prev_time = ts
                 continue
 
-            # Matching hard ceiling at the bottom of the play area — see
-            # GEM_SAFE_Y_MAX definition (2026-08-28 Tier/Wave-box incident).
+            # Bottom of the orbit sits near the menu band. An on-orbit lock
+            # there is the real gem — keep the angle, just don't tap yet.
             if cy >= GEM_SAFE_Y_MAX:
+                if abs(radius - r0) <= r0 * 0.15:
+                    prev_angle = math.atan2(cy - tower_cy, cx - tower_cx)
+                    prev_time = ts
+                    prev_r = radius
+                    first_lock = True
+                    miss_streak = 0
+                    continue
                 miss_streak += 1
                 print(f"[~] gem tracking: detection ({cx},{cy}) inside bottom-menu safety band "
                       f"(y>={GEM_SAFE_Y_MAX:.0f}) — ignoring ({miss_streak}/4)", flush=True)
@@ -578,6 +657,19 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
                 prev_time = ts
                 continue
 
+            # Stay on the radius the shape detector locked. A centroid that
+            # slides inward is still inside the tower ring; 15% of that radius
+            # is enough wobble, and it scales with the frame.
+            if abs(radius - r0) > r0 * 0.15:
+                miss_streak += 1
+                print(f"[~] gem tracking: radius {radius:.0f} left the orbit r0={r0:.0f} "
+                      f"— ignoring ({miss_streak}/4)", flush=True)
+                if miss_streak >= 4:
+                    return
+                prev_angle = pred_angle
+                prev_time = ts
+                continue
+
             miss_streak = 0
             first_lock = True
             angle = math.atan2(cy - tower_cy, cx - tower_cx)
@@ -592,7 +684,7 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
                         _last_gem_obs = (angle, ts)
                         print(
                             f"[~] gem tracking: dt={dt:.3f}s Δ={math.degrees(delta):.1f}° "
-                            f"→ period={2*math.pi/_smoothed_omega:.2f}s count={count}",
+                            f"→ period={2*math.pi/_smoothed_omega:.2f}s",
                             flush=True,
                         )
 
@@ -606,32 +698,23 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
             if last_tap_time is not None and (ts - last_tap_time) < orbit_period * 0.8:
                 continue
 
-            # Tap: predict where the gem will be after stream pipeline latency.
-            # STREAM_LATENCY is shorter than PIPELINE_LATENCY because stream frames
-            # skip the slow ADB screencap step (~0.8s saved).
+            # Stream frame is fresh; ADB tap is quick. STREAM_LATENCY is the lead.
             tap_pos = gem.predict_tap((cx, cy), (tower_cx, tower_cy),
                                      STREAM_LATENCY, omega=_smoothed_omega)
-            if tap_pos[1] < GEM_SAFE_Y_MIN:
-                print(f"[~] gem tracking: predicted tap ({tap_pos[0]},{tap_pos[1]}) inside top-HUD "
-                      f"safety band (y<{GEM_SAFE_Y_MIN:.0f}) — refusing to tap", flush=True)
-                miss_streak += 1
-                if miss_streak >= 4:
-                    return
-                continue
-            if tap_pos[1] >= GEM_SAFE_Y_MAX:
-                print(f"[~] gem tracking: predicted tap ({tap_pos[0]},{tap_pos[1]}) inside bottom-menu "
-                      f"safety band (y>={GEM_SAFE_Y_MAX:.0f}) — refusing to tap", flush=True)
-                miss_streak += 1
-                if miss_streak >= 4:
-                    return
+            # Gem is still valid — the lead just hasn't cleared the menu yet.
+            # Waiting is correct; counting these as misses aborted the track.
+            if tap_pos[1] < GEM_SAFE_Y_MIN or tap_pos[1] >= GEM_SAFE_Y_MAX:
                 continue
             elapsed = ts - loop_start
+            # Gem count is only needed to score the tap, not to follow the orbit.
+            img_pil = bgr_to_pil(img_bgr)
+            count = read_gem_count(img_pil)
             print(
                 f"[+] gem tracking tap: ({cx},{cy}) → ({tap_pos[0]},{tap_pos[1]}) "
                 f"period={orbit_period:.2f}s count={count}",
                 flush=True,
             )
-            _stream_tap(*tap_pos)
+            _gem_tap(*tap_pos)
             last_tap_time = time.monotonic()
             # Wait 2s for tap to land and any gem-collection animation to settle,
             # then read count_after from a stream frame.
@@ -660,18 +743,41 @@ def gem_tracking_loop(first_img_bgr, first_tower, first_det, loop_start):
 
 
 def read_gem_count(img_pil):
-    """Read the floating gem count (3rd stat row, upper-left). Returns int or None."""
-    # Tight single-row crop at the gem count line (y≈332 in active gameplay).
-    # PSM 7 (single text line) avoids picking up neighbouring stats.
-    crop = img_pil.crop((30, 315, 500, 370))
-    crop = crop.resize((crop.width * 3, crop.height * 3), Image.LANCZOS)
-    text = pytesseract.image_to_string(crop, config="--psm 11").strip()
+    """Read the gem count beside the diamond in the upper-left HUD. Returns int or None.
+
+    The box and the gap that cuts off battlefield ink are fractions of the
+    frame, calibrated on 1080×2400 (x 78–460, y 320–376, gap 14px). The
+    diamond sits just left of the box; including it made Tesseract glue
+    extra digits onto the count.
+    """
+    w, h = img_pil.size
+    crop = img_pil.crop((
+        int(w * 78 / 1080), int(h * 320 / 2400),
+        int(w * 460 / 1080), int(h * 376 / 2400),
+    )).convert("L")
+    arr = np.where(np.array(crop) > 200, 255, 0).astype(np.uint8)
+    cols = np.flatnonzero(arr.max(axis=0) > 0)
+    if cols.size == 0:
+        return None
+    gap = max(2, int(w * 14 / 1080))
+    splits = np.flatnonzero(np.diff(cols) > gap)
+    start = int(cols[0])
+    end = int(cols[splits[0]]) if splits.size else int(cols[-1])
+    if end - start < max(4, int(w * 16 / 1080)):
+        return None
+    pad = max(1, int(w * 6 / 1080))
+    digit = arr[:, max(0, start - pad):min(arr.shape[1], end + 1 + pad)]
+    img = Image.fromarray(digit).resize((digit.shape[1] * 3, digit.shape[0] * 3), Image.LANCZOS)
+    text = pytesseract.image_to_string(
+        img,
+        config="--psm 8 -c tessedit_char_whitelist=0123456789",
+        timeout=OCR_TIMEOUT,
+    )
     m = re.search(r"\d+", text)
     if not m:
         return None
     val = int(m.group())
-    # Sanity-check: gem count is a plain integer ≤ 999999; reject if implausibly large.
-    return val if val <= 999_999 else None
+    return val if 0 < val <= 999_999 else None
 
 
 def log_gem_attempt(img_pil, detected, pred, score, radius,
@@ -700,11 +806,12 @@ def log_gem_attempt(img_pil, detected, pred, score, radius,
         img_path = fp_dir / f"{ts}_fp.png"
         ann = img_pil.copy()
         draw = ImageDraw.Draw(ann)
-        px, py, r = pred[0], pred[1], 60
-        green = (0, 255, 0)
-        draw.line([(px - r, py), (px + r, py)], fill=green, width=2)
-        draw.line([(px, py - r), (px, py + r)], fill=green, width=2)
-        draw.ellipse([(px - r, py - r), (px + r, py + r)], outline=green, width=2)
+        # Green = tap target; cyan = detection (when they differ).
+        for (px, py), color in ((pred, (0, 255, 0)), (detected, (0, 220, 255))):
+            r = 50
+            draw.line([(px - r, py), (px + r, py)], fill=color, width=2)
+            draw.line([(px, py - r), (px, py + r)], fill=color, width=2)
+            draw.ellipse([(px - r, py - r), (px + r, py + r)], outline=color, width=2)
         ann.save(str(img_path))
         _chown(img_path)
         print(f"[!] gem miss logged → {img_path.name}", flush=True)
@@ -757,6 +864,17 @@ def send_retry_webhook(img_pil):
 
 
 DROIDCTRL_URL = "http://droidctrl:6080"
+# Same optional token as the stream server. Unset means no header is sent.
+_DROIDCTRL_TOKEN = os.environ.get("DROIDCTRL_TOKEN", "").strip()
+_http = requests.Session()
+if _DROIDCTRL_TOKEN:
+    _http.headers["X-Droidctrl-Token"] = _DROIDCTRL_TOKEN
+
+
+def _ws_header():
+    if not _DROIDCTRL_TOKEN:
+        return None
+    return [f"X-Droidctrl-Token: {_DROIDCTRL_TOKEN}"]
 
 ROUND_END_CLIP_SECONDS = float(os.environ.get("ROUND_END_CLIP_SECONDS", "30"))
 
@@ -769,7 +887,7 @@ def save_round_end_clip():
     if not BACKUP_DIR:
         return
     try:
-        r = requests.get(f"{DROIDCTRL_URL}/clip",
+        r = _http.get(f"{DROIDCTRL_URL}/clip",
                           params={"seconds": ROUND_END_CLIP_SECONDS}, timeout=25)
     except Exception as e:
         print(f"[!] round-end clip: request failed: {e}", flush=True)
@@ -802,7 +920,7 @@ def clip_buffer_keepalive():
     import websocket
     while True:
         try:
-            ws = websocket.create_connection(STREAM_URL, timeout=10)
+            ws = websocket.create_connection(STREAM_URL, timeout=10, header=_ws_header())
             print("[~] clip buffer keepalive: connected", flush=True)
             ws.settimeout(30)
             while True:
@@ -862,7 +980,7 @@ def val(name, default=None):
 
 def _set_item(item_id, state):
     try:
-        requests.get(f"{DROIDCTRL_URL}/item/set",
+        _http.get(f"{DROIDCTRL_URL}/item/set",
                      params={"id": item_id, "state": state}, timeout=5)
     except Exception:
         pass
@@ -874,11 +992,11 @@ def _set_item(item_id, state):
 def _register_items():
     for item in ITEMS:
         try:
-            requests.get(f"{DROIDCTRL_URL}/item/register", params=item, timeout=5)
+            _http.get(f"{DROIDCTRL_URL}/item/register", params=item, timeout=5)
         except Exception:
             pass
     try:
-        states = requests.get(f"{DROIDCTRL_URL}/item/states", timeout=5).json()
+        states = _http.get(f"{DROIDCTRL_URL}/item/states", timeout=5).json()
         with _item_lock:
             for key, val in states.items():
                 if key in _item_states and _item_states[key] != val:
@@ -951,7 +1069,7 @@ def _heartbeat_items():
     heartbeat and trip droidctrl's item decay."""
     while True:
         try:
-            requests.get(f"{DROIDCTRL_URL}/item/heartbeat", timeout=5)
+            _http.get(f"{DROIDCTRL_URL}/item/heartbeat", timeout=5)
         except Exception as e:
             print(f"[!] heartbeat: {e}", flush=True)
         time.sleep(1)
@@ -976,7 +1094,7 @@ def _push_update_label():
     if label == _pushed_update_label:
         return
     try:
-        requests.get(f"{DROIDCTRL_URL}/item/register",
+        _http.get(f"{DROIDCTRL_URL}/item/register",
                      params={"id": "check_update", "type": "button", "desc": label,
                              "preserve_state": "true"}, timeout=5)
         _pushed_update_label = label
@@ -988,7 +1106,7 @@ def _poll_items():
     while True:
         try:
             _push_update_label()
-            states = requests.get(f"{DROIDCTRL_URL}/item/states", timeout=5).json()
+            states = _http.get(f"{DROIDCTRL_URL}/item/states", timeout=5).json()
             changed = False
             with _item_lock:
                 for key, new_val in states.items():
@@ -1024,8 +1142,15 @@ def run():
     )
 
     retry_time = 0.0
+    # Discord "run ended" ping. Stays latched until a live round is back
+    # (tower seen, and retry OCR actually ran and missed). One frame is not
+    # enough: the death dialog's rounded border false-positives as a tower,
+    # and a single missed "retry" read would re-arm and spam again.
+    retry_alerted = False
+    live_scans = 0
     round_end_clip_saved = False
     return_time = 0.0
+    last_overlay_scan = 0.0
     battle_time = 0.0
     last_dat_mtime = 0
     gem_first_seen = None
@@ -1043,24 +1168,20 @@ def run():
 
             if flag("tower_focus") and not is_tower_focused():
                 start_tower()
+                # A failed focus used to fall straight back into am start.
+                time.sleep(2)
                 continue
 
             img_bgr = gem.screencap_raw()
-            tower = gem.find_tower_center(img_bgr)
+            t_cap = time.monotonic()
+            tower = _get_tower(img_bgr)
+            # Hough on cache miss still takes ~1–2s. Detecting on that stale
+            # frame and capping lead at GEM_MAX_LEAD still lands far off the
+            # gem — refresh so detect+tap only pay screencap+shape latency.
+            if tower is not None and (time.monotonic() - t_cap) > 0.6:
+                img_bgr = gem.screencap_raw()
+                t_cap = time.monotonic()
             img_pil = bgr_to_pil(img_bgr)
-
-            # "OFFLINE" dialog can appear over any screen (in-game or menu),
-            # so it's checked before the tower-gated branches, not inside them.
-            offline_pos = ocr_find_in_region(img_pil, "offline", y0_frac=0.25, y1_frac=0.5)
-            if offline_pos:
-                ok_pos = ocr_find_in_region(img_pil, "ok", y0_frac=0.4, y1_frac=0.6)
-                if ok_pos:
-                    print(f"[+] 'OFFLINE' dialog — tapping OK at {ok_pos}", flush=True)
-                    tap(*ok_pos)
-                else:
-                    print("[-] 'OFFLINE' dialog found but OK button not located", flush=True)
-                _wakeup.wait(timeout=POLL_INTERVAL)
-                continue
 
             total_ticks += 1
             if tower is not None:
@@ -1077,30 +1198,124 @@ def run():
                 total_ticks = 0
                 status_time = now
 
+            # Gem path runs before any OCR — tesseract was adding ~1s+ of
+            # latency on top of Hough, so a fixed 0.35s lead always landed short.
             if tower is not None:
-                result = try_gem(img_bgr, tower)
+                lead = min(time.monotonic() - t_cap + GEM_TAP_LATENCY, GEM_MAX_LEAD)
+                result = try_gem(img_bgr, tower, lead_s=lead)
                 if result:
                     tap_pos, det_x, det_y, det_score, det_r = result
                     _update_omega(det_x, det_y, tower, time.monotonic())
                     if gem_first_seen is None:
                         gem_first_seen = time.monotonic()
                     if flag("gem_click"):
-                        gem_tracking_loop(
-                            img_bgr, tower,
-                            (det_x, det_y, det_score, det_r),
-                            gem_first_seen,
+                        hit = False
+                        pre_tap_pil = img_pil
+                        # Tap FIRST — gem-count OCR before the tap was adding
+                        # invisible latency on top of the logged lead.
+                        lead = min(time.monotonic() - t_cap + GEM_TAP_LATENCY, GEM_MAX_LEAD)
+                        tap_pos = _gem_tap_predicted(det_x, det_y, tower, lead)
+                        print(f"[~] gem tapped lead={lead:.2f}s at {tap_pos}", flush=True)
+                        time.sleep(0.9)
+                        img_bgr = gem.screencap_raw()
+                        t_cap = time.monotonic()
+                        img_pil = bgr_to_pil(img_bgr)
+                        count_before = read_gem_count(pre_tap_pil)
+                        count_after = read_gem_count(img_pil)
+                        delta = (count_after - count_before
+                                 if count_before is not None and count_after is not None
+                                 else None)
+                        hit = delta in (1, 2)
+                        print(
+                            f"[{'hit' if hit else 'miss'}] gem initial tap: "
+                            f"count {count_before}→{count_after}",
+                            flush=True,
                         )
+                        log_gem_attempt(
+                            pre_tap_pil if not hit else img_pil,
+                            (det_x, det_y), tap_pos, det_score, det_r,
+                            count_before, count_after,
+                            time.monotonic() - gem_first_seen, hit,
+                        )
+                        if not hit:
+                            # Claim can appear while we retry gems — don't let
+                            # a stuck floating-gem miss starve the +6 button.
+                            claim_pos = ocr_find_in_region(img_pil, "claim", y0_frac=0.5, x1_frac=0.5)
+                            if claim_pos and flag("claim_click"):
+                                cb = read_gem_count(img_pil)
+                                tap(*claim_pos)
+                                time.sleep(1)
+                                ca = read_gem_count(bgr_to_pil(gem.screencap_raw()))
+                                delta = (f"+{ca - cb}" if (cb is not None and ca is not None) else "?")
+                                print(f"[+] 'claim' at {claim_pos} — tapping during gem retry ({cb}→{ca}, {delta})", flush=True)
+                                img_bgr = gem.screencap_raw()
+                                t_cap = time.monotonic()
+                                img_pil = bgr_to_pil(img_bgr)
+                            for attempt in range(5):
+                                time.sleep(0.35)
+                                img_bgr = gem.screencap_raw()
+                                t_cap = time.monotonic()
+                                img_pil = bgr_to_pil(img_bgr)
+                                fresh_tower = _get_tower(img_bgr) or tower
+                                lead = min(time.monotonic() - t_cap + GEM_TAP_LATENCY, GEM_MAX_LEAD)
+                                retry = try_gem(img_bgr, fresh_tower, lead_s=lead)
+                                if not retry:
+                                    print(f"[~] gem ADB retry {attempt+1}/5: no gem", flush=True)
+                                    continue
+                                r_pred, rx, ry, rscore, rr = retry
+                                pre_tap_pil = img_pil
+                                lead = min(time.monotonic() - t_cap + GEM_TAP_LATENCY, GEM_MAX_LEAD)
+                                print(f"[~] gem ADB retry {attempt+1}/5 tap lead={lead:.2f}s", flush=True)
+                                r_pred = _gem_tap_predicted(rx, ry, fresh_tower, lead)
+                                time.sleep(0.9)
+                                img_bgr = gem.screencap_raw()
+                                t_cap = time.monotonic()
+                                img_pil = bgr_to_pil(img_bgr)
+                                count_before = read_gem_count(pre_tap_pil)
+                                count_after = read_gem_count(img_pil)
+                                delta = (count_after - count_before
+                                         if count_before is not None and count_after is not None
+                                         else None)
+                                ok = delta in (1, 2)
+                                print(
+                                    f"[{'hit' if ok else 'miss'}] gem ADB retry: "
+                                    f"count {count_before}→{count_after}",
+                                    flush=True,
+                                )
+                                log_gem_attempt(
+                                    pre_tap_pil if not ok else img_pil,
+                                    (rx, ry), r_pred, rscore, rr,
+                                    count_before, count_after,
+                                    time.monotonic() - gem_first_seen, ok,
+                                )
+                                if ok:
+                                    hit = True
+                                    break
                         gem_first_seen = None
                         last_gem_tap_time = time.monotonic()
                     else:
                         print(f"[.] gem_click off — would track gem at ({det_x},{det_y})", flush=True)
                         _wakeup.wait(timeout=max(0, POLL_INTERVAL - 1))
-                    continue
+                        continue
                 else:
                     gem_first_seen = None
             else:
                 print("[-] No tower center found", flush=True)
 
+            # "OFFLINE" dialog can appear over any screen (in-game or menu).
+            # Checked after the gem path so tesseract doesn't delay taps.
+            offline_pos = ocr_find_in_region(img_pil, "offline", y0_frac=0.25, y1_frac=0.5)
+            if offline_pos:
+                ok_pos = ocr_find_in_region(img_pil, "ok", y0_frac=0.4, y1_frac=0.6)
+                if ok_pos:
+                    print(f"[+] 'OFFLINE' dialog — tapping OK at {ok_pos}", flush=True)
+                    tap(*ok_pos)
+                else:
+                    print("[-] 'OFFLINE' dialog found but OK button not located", flush=True)
+                _wakeup.wait(timeout=POLL_INTERVAL)
+                continue
+
+            if tower is None:
                 resume_pos = ocr_find_in_region(img_pil, "resume", x0_frac=0.5, y0_frac=0.5) if flag("resume_round") else None
                 if resume_pos:
                     print(f"[+] 'Welcome Back' dialog — tapping Resume at {resume_pos}", flush=True)
@@ -1146,9 +1361,23 @@ def run():
             elif battle_time != 0.0:
                 battle_time = 0.0
 
+            # Return/retry stay cropped (center band / lower 40%) instead of a
+            # full-frame OCR. A real tower slows the scan down; skipping a scan
+            # must not look like "overlay gone". Retry is never dropped entirely
+            # while a tower is detected — Hough false-positives on the death dialog.
+            scan_overlays = tower is None or (now - last_overlay_scan) >= OVERLAY_SCAN_GAP
+            if scan_overlays:
+                last_overlay_scan = now
+
             # Return-to-game check runs regardless of tower detection (overlay
-            # can appear even when a false-positive tower is detected)
-            return_pos = ocr_find(img_pil, "return") if flag("return_to_game") else None
+            # can appear even when a false-positive tower is detected).
+            # Lab/Cards/etc. put "Tap To Return To Game" on a bottom bar
+            # (y≈0.95); the old 0.30–0.70 crop never saw it.
+            return_pos = None
+            if flag("return_to_game") and scan_overlays:
+                return_pos = ocr_find_in_region(
+                    img_pil, "return", y0_frac=0.30, y1_frac=1.0,
+                )
             if return_pos:
                 now = time.monotonic()
                 if return_time == 0.0:
@@ -1163,7 +1392,7 @@ def run():
                 _wakeup.wait(timeout=POLL_INTERVAL)
                 continue
 
-            if return_time != 0.0:
+            if scan_overlays and return_time != 0.0:
                 print("[-] 'return to game' gone — resuming normal play", flush=True)
                 return_time = 0.0
 
@@ -1172,8 +1401,12 @@ def run():
             # rounded border (observed: fit a full circle to the box outline,
             # brightness cleared the ring threshold), which would otherwise
             # make the retry screen permanently invisible to this check.
-            retry_pos = ocr_find(img_pil, "retry")
+            if not scan_overlays:
+                retry_pos = None
+            else:
+                retry_pos = ocr_find_in_region(img_pil, "retry", y0_frac=0.60, y1_frac=1.0)
             if retry_pos:
+                live_scans = 0
                 if not round_end_clip_saved:
                     round_end_clip_saved = True
                     threading.Thread(target=save_round_end_clip, daemon=True).start()
@@ -1187,7 +1420,9 @@ def run():
                 else:
                     now = time.monotonic()
                     if retry_time == 0.0:
-                        send_retry_webhook(img_pil)
+                        if not retry_alerted:
+                            send_retry_webhook(img_pil)
+                            retry_alerted = True
                         if not auto_retry:
                             print(f"[-] 'retry' found — auto-resume off, waiting for manual input", flush=True)
                         elif val("retry_wait", RETRY_WAIT) == 0:
@@ -1216,8 +1451,15 @@ def run():
                             f"[-] 'retry' found — {'waiting' if auto_retry else 'auto-resume off'} ({now - retry_time:.0f}/{val("retry_wait", RETRY_WAIT):.0f}s)",
                             flush=True,
                         )
-            else:
+            elif scan_overlays:
                 round_end_clip_saved = False
+                if tower is not None:
+                    live_scans += 1
+                    if retry_alerted and live_scans >= 2:
+                        retry_alerted = False
+                        print("[*] live round — retry alert armed for the next run end", flush=True)
+                else:
+                    live_scans = 0
                 if retry_time != 0.0:
                     print("[-] retry screen gone — resetting timer", flush=True)
                     retry_time = 0.0
