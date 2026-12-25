@@ -33,8 +33,30 @@ git clone https://github.com/crognlie/droidctrl-automator automator
 docker compose --profile automator up -d --build automator
 ```
 
-Env vars come from droidctrl's `.env`. The parent `compose.yml` has the
-automator service definition; this repo's own `compose.yml` is ignored.
+droidctrl's `compose.automator.example.yml` pulls this service in with
+`extends`, so this repo's `compose.yml` stays the single source of truth
+for the build, mounts, and settings. New files here are picked up by
+droidctrl with no change on its side:
+
+```yaml
+  automator:
+    extends:
+      file: ./automator/compose.yml
+      service: automator
+    profiles: ["automator"]
+    container_name: droidctrl-automator
+    depends_on: [stream]
+```
+
+Where settings go in this mode:
+
+- Automator settings (`POLL_INTERVAL`, webhooks, …) go in **`automator/.env`**.
+  They are loaded through `env_file`.
+- Values used in mount paths (`BACKUP_DIR`, `ADB_KEY_DIR`) go in **droidctrl's
+  `.env`**, because Compose fills in `${…}` from the project that runs it.
+
+The service name `automator` and the file path `compose.yml` are a contract
+with droidctrl. Renaming either breaks parent setups that use `extends`.
 
 ### Option B — standalone
 
