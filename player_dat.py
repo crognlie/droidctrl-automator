@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 MAGIC = b'TDS1'
+GZIP_MAGIC = b'\x1f\x8b'
 FORMAT_VERSION = 1
 IV_LEN = 16
 MAC_LEN = 32
@@ -109,14 +110,25 @@ def _decode_tds1(raw: bytes) -> bytes:
     return unmask(plain)
 
 
-def decode_player_dat(raw: bytes) -> bytes:
-    """Return NRBF bytes from a gzip save, a raw NRBF save, or a TDS1 save."""
-    if raw[:2] == b'\x1f\x8b':
-        raw = gzip.decompress(raw)
+def decrypt_player_dat(raw: bytes) -> bytes:
+    """Return the gzipped save with any TDS1 encryption removed.
+
+    Handles a TDS1 save (decrypts to gzip), a TDS1 save wrapped in an outer
+    gzip, a plain gzip save (returned as is), and a raw NRBF save (gzipped
+    so the result is always gzip).
+    """
+    if raw[:2] == GZIP_MAGIC:
+        inner = gzip.decompress(raw)
+        if inner[:4] != MAGIC:
+            return raw
+        raw = inner
     if raw[:4] == MAGIC:
         raw = _decode_tds1(raw)
-        if raw[:2] == b'\x1f\x8b':
-            raw = gzip.decompress(raw)
-    elif raw[:2] == b'\x1f\x8b':
-        raw = gzip.decompress(raw)
+    if raw[:2] != GZIP_MAGIC:
+        raw = gzip.compress(raw)
     return raw
+
+
+def decode_player_dat(raw: bytes) -> bytes:
+    """Return NRBF bytes from a gzip save, a raw NRBF save, or a TDS1 save."""
+    return gzip.decompress(decrypt_player_dat(raw))
