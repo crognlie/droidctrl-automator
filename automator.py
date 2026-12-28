@@ -938,6 +938,7 @@ def clip_buffer_keepalive():
 _item_states = {
     "automator":      True,
     "gem_click":      True,
+    "auto_nuke":      False,
     "claim_click":    True,
     "tower_focus":    True,
     "return_to_game": True,
@@ -961,6 +962,7 @@ ITEMS = [
     {"id": "return_wait",    "type": "numeric", "desc": "Return delay (s)",      "state": str(RETURN_WAIT),   "preserve_state": "true",  "order": "35"},
     {"id": "claim_click",    "type": "toggle",  "desc": "Ad Gem claiming",            "state": "true",             "preserve_state": "true",  "order": "40"},
     {"id": "gem_click",      "type": "toggle",  "desc": "Floating gem claiming",         "state": "true",             "preserve_state": "true",  "order": "50"},
+    {"id": "auto_nuke",      "type": "toggle",  "desc": "Auto-Nuke (fire when ready)", "state": "false",            "preserve_state": "true",  "order": "55"},
     {"id": "backup",         "type": "toggle",  "desc": "playerInfo.dat backup",         "state": "true",             "preserve_state": "true",  "order": "60"},
     {"id": "save_game",      "type": "button",  "desc": "Save game",         "state": "false",                                         "order": "65"},
     {"id": "check_update",   "type": "button",  "desc": "Update",                        "state": "false",                                         "order": "67"},
@@ -1127,6 +1129,45 @@ def _poll_items():
         time.sleep(1)
 
 
+class _AutoNuke:
+    def __init__(self):
+        self.round_ended()
+
+    def round_ended(self):
+        self.attempted = False
+        self.absent_frames = 0
+
+    def poll(self, img_bgr):
+        if not flag("auto_nuke", False):
+            return
+        button = gem.detect_nuke_button(img_bgr)
+        if button is None:
+            if self.attempted:
+                self.absent_frames += 1
+                if self.absent_frames >= 2:
+                    self.attempted = False
+            return
+        self.absent_frames = 0
+        if self.attempted or not button[1]:
+            return
+
+        # OCR and other actions may have run since the poll frame. Check
+        # again so a menu opening or a manual Nuke doesn't leave a stale tap.
+        current = gem.detect_nuke_button(gem.screencap_raw())
+        if (current is None or not current[1] or not is_tower_focused()
+                or not flag("automator") or not flag("auto_nuke", False)):
+            return
+        self.attempted = True
+        pos = current[0]
+        print(f"[+] Auto-Nuke: ready at {pos} — tapping", flush=True)
+        tap(*pos)
+        time.sleep(0.6)
+        if gem.detect_nuke_button(gem.screencap_raw()) is None:
+            print("[hit] Auto-Nuke: button disappeared", flush=True)
+        else:
+            print("[!] Auto-Nuke: button still visible — won't tap it again until it clears", flush=True)
+
+
 def run():
     wait_for_device()
     _register_items()
@@ -1153,6 +1194,7 @@ def run():
     last_overlay_scan = 0.0
     battle_time = 0.0
     last_dat_mtime = 0
+    auto_nuke = _AutoNuke()
     gem_first_seen = None
     last_gem_tap_time = None
     status_time = time.monotonic()
@@ -1406,6 +1448,7 @@ def run():
             else:
                 retry_pos = ocr_find_in_region(img_pil, "retry", y0_frac=0.60, y1_frac=1.0)
             if retry_pos:
+                auto_nuke.round_ended()
                 live_scans = 0
                 if not round_end_clip_saved:
                     round_end_clip_saved = True
@@ -1465,6 +1508,11 @@ def run():
                     retry_time = 0.0
                 elif tower is None:
                     print("[-] No tower — menu mode, no retry found", flush=True)
+
+            # The upgrade panel moves the tower up and can defeat Hough;
+            # the distinctive bright Nuke button is the in-round cue here.
+            if not retry_pos:
+                auto_nuke.poll(img_bgr)
 
             if BACKUP_DIR and flag("backup"):
                 r = subprocess.run(

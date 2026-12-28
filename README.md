@@ -5,6 +5,7 @@ Autoclicker for **The Tower** by Tech Tree Games (Android). Sits next to a
 
 - Taps the **orbiting gem** using CV-based detection with tap-ahead prediction.
 - Taps **CLAIM** when a gem drop shows up via OCR.
+- Optionally fires **Nuke** when its button becomes usable.
 - Waits a configurable delay after a run ends, then taps **RETRY** automatically.
 - Posts a screenshot to a Discord webhook when a run ends (optional).
 
@@ -91,6 +92,14 @@ on `droidctrl:5037` exist).
 | `GEM_RADIUS_MAX` | Orbit-radius filter upper bound in pixels | `360` |
 | `GEM_PERIOD` | Gem orbit period in seconds (used for tap-ahead prediction) | `12.0` |
 | `PIPELINE_LATENCY` | Capture-to-tap latency in seconds (controls how far ahead to predict) | `0.9` |
+
+### Auto-Nuke
+
+Enable **Auto-Nuke (fire when ready)** in the droidctrl gear menu. It is
+off by default. The automator looks for the bomb icon and its bright
+yellow-green border with the upgrade panel either open or closed. It skips
+the dim button during Intro Sprint. After tapping, it checks that the
+button disappeared and won't tap the same visible button repeatedly.
 
 ### Retry webhook
 
