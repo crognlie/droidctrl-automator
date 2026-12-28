@@ -354,6 +354,84 @@ def detect_gem(img_bgr):
     return best
 
 
+# ---------- Nuke button ----------
+
+# White bomb glyph with three small circles, at a reference height of 1024 px.
+# The glyph identifies the button; its border distinguishes ready from disabled.
+_NUKE_GLYPH = cv2.GaussianBlur(np.array([
+    [255 if pixel == "#" else 0 for pixel in row] for row in (
+        "................................",
+        "..........###.###.###...........",
+        "..........#.##...#..#...........",
+        "..........##.#...#.##...........",
+        "...........###...###............",
+        ".............#####..............",
+        "............##...##.............",
+        "...........#......##............",
+        "...........#.......#............",
+        "...........#.......#............",
+        "...........#.......#............",
+        "...........#.......#.....##.....",
+        "...........#.......#...#....#...",
+        "...........#.......#..#......#..",
+        "...........#.......#..#..##..#..",
+        "...........#.......#..#...#.....",
+        "...........#.......#..#......#..",
+        "............#.....#..........#..",
+        ".....####....#####.....##..##...",
+        "....#....#......................",
+        "...#......#.....................",
+        "...#..##..#.....##..##..........",
+        "...#...#..#....#.....#..........",
+        "...#......#....#..##..#.........",
+        "....#....#.....#......#.........",
+        ".....####......#..#...#.........",
+        "...............#......#.........",
+        "................#....#..........",
+        ".................###............",
+        "................................",
+    )
+], dtype=np.uint8), (5, 5), 1.0)
+
+
+def detect_nuke_button(img_bgr):
+    """Return ((x, y), ready), or None if the Nuke button isn't visible."""
+    h, w = img_bgr.shape[:2]
+    ref_w = round(w * 1024 / h)
+    if ref_w < 75:
+        return None
+    scaled = cv2.resize(img_bgr, (ref_w, 1024), interpolation=cv2.INTER_AREA)
+    # Upgrade tabs move the HUD up, but the button stays near the left edge.
+    roi = scaled[500:900, :round(ref_w * 0.18)]
+    th, tw = _NUKE_GLYPH.shape
+    if roi.shape[1] < tw:
+        return None
+    white = cv2.subtract(roi.min(axis=2), 65)
+    white = cv2.GaussianBlur(white, (5, 5), 1.0)
+    scores = cv2.matchTemplate(white, _NUKE_GLYPH, cv2.TM_CCOEFF_NORMED)
+    # Ignore nearly empty patches, where normalization can amplify rounding.
+    ink_count = cv2.matchTemplate(
+        (white > 20).astype(np.uint8), np.ones((th, tw), np.uint8), cv2.TM_CCORR,
+    )
+    scores[ink_count < 45] = 0
+    _, score, _, (x, y) = cv2.minMaxLoc(scores)
+    if score < 0.75:
+        return None
+    y += 500
+
+    def lit_border(y0, y1):
+        # Require a long, bright yellow-green line. Particles or the dim
+        # Intro Sprint border shouldn't pass this test on both edges.
+        border = scaled[y0:y1, max(0, x - 9):x + tw + 8]
+        blue, green, red = cv2.split(border)
+        rg = np.minimum(red, green)
+        lit = (rg >= 145) & (blue <= 0.75 * rg)
+        return bool(lit.mean(axis=1).max() >= 0.65)
+
+    ready = lit_border(y - 9, y - 1) and lit_border(y + th, y + th + 10)
+    return (round((x + tw / 2) * w / ref_w), round((y + th / 2) * h / 1024)), ready
+
+
 # ---------- tower center ----------
 
 
